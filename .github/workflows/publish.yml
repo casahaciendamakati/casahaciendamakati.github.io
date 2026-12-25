@@ -1,0 +1,102 @@
+name: Publish Casa Hacienda official website
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+concurrency:
+  group: casa-hacienda-organization-pages
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      source_sha: ${{ steps.check.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: migi-macati/casa-hacienda-makati
+          ref: main
+          path: source
+          persist-credentials: false
+      - name: Check whether the authoritative source changed
+        id: check
+        shell: bash
+        run: |
+          sha="$(git -C source rev-parse HEAD)"
+          echo "source_sha=$sha" >> "$GITHUB_OUTPUT"
+          deployed="$(curl -fsS --max-time 15 "https://casahaciendamakati.github.io/deployment-source.json?check=$sha" | jq -r '.sha // empty' || true)"
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && "$deployed" == "$sha" ]]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Source unchanged; no new deployment."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.publish == 'true'
+        with:
+          node-version: 22
+      - uses: actions/configure-pages@v5
+        if: steps.check.outputs.publish == 'true'
+        id: pages
+      - run: npm ci --no-audit --no-fund
+        if: steps.check.outputs.publish == 'true'
+        working-directory: source
+      - run: npm run build
+        if: steps.check.outputs.publish == 'true'
+        working-directory: source
+      - name: Prepare organization-root website
+        if: steps.check.outputs.publish == 'true'
+        working-directory: source
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          SOURCE_SHA: ${{ steps.check.outputs.source_sha }}
+        run: |
+          test "${PAGES_URL%/}" = "https://casahaciendamakati.github.io"
+          node scripts/prepare-pages.mjs "$PAGES_URL"
+          printf '{"sha":"%s"}\n' "$SOURCE_SHA" > public/deployment-source.json
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.check.outputs.publish == 'true'
+        with:
+          path: source/public
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deploy
+  acceptance:
+    needs: [build, deploy]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CHM_PUBLIC_URL: https://casahaciendamakati.github.io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: migi-macati/casa-hacienda-makati
+          ref: ${{ needs.build.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install playwright==1.57.0
+      - run: python -m playwright install --with-deps chromium
+      - run: python scripts/audit-production.py --self-test
+      - run: python scripts/audit-production.py
